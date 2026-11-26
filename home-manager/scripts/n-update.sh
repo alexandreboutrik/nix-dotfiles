@@ -206,6 +206,18 @@ parse_args() {
 	host="${host:-"$(hostname)"}"
 }
 
+SUDO_KEEPALIVE_PID=""
+LOCK_BACKUP=""
+
+cleanup() {
+	if [[ -n "${SUDO_KEEPALIVE_PID}" ]]; then
+		kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true
+	fi
+	if [[ -n "${LOCK_BACKUP}" ]]; then
+		rm -f "${LOCK_BACKUP}"
+	fi
+}
+
 main() {
 	local dotfiles="${NIX_DOTFILES:-"${HOME}/nix-dotfiles"}"
 	local host=""
@@ -220,6 +232,8 @@ main() {
 		error "Flake repository root or flake.lock not found at '${dotfiles}'."
 		return 1
 	fi
+
+	trap cleanup EXIT
 
 	# --------------------------
 	# Upfront Credential Acquisition
@@ -240,7 +254,6 @@ main() {
 			done
 		) &
 		SUDO_KEEPALIVE_PID=$!
-		trap 'kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true' EXIT
 	fi
 
 	if [[ "${auto_push}" == true ]]; then
@@ -262,6 +275,9 @@ main() {
 	subtext "Current nixpkgs commit:      ${OLD_NIXPKGS_REV:-unknown}"
 	subtext "Current home-manager commit: ${OLD_HM_REV:-unknown}"
 
+	LOCK_BACKUP=$(mktemp)
+	cp "${dotfiles}/flake.lock" "${LOCK_BACKUP}"
+
 	subtext "Updating flake lock inputs (nixpkgs & home-manager)..."
 	local update_err
 	if ! update_err=$(nix flake update --no-warn-dirty --flake "${dotfiles}" 2>&1); then
@@ -277,7 +293,7 @@ main() {
 	subtext "Target home-manager commit:  ${NEW_HM_REV:-unknown}"
 
 	# Exit early if inputs did not advance
-	if git -C "${dotfiles}" diff --quiet flake.lock; then
+	if cmp -s "${LOCK_BACKUP}" "${dotfiles}/flake.lock"; then
 		success "No upstream updates available. flake.lock is already at the latest revision."
 		return 0
 	fi
@@ -291,7 +307,7 @@ main() {
 
 	if ! nix build --no-warn-dirty "${dotfiles}#nixosConfigurations.${host}.config.system.build.toplevel" --out-link "${OUT_LINK}"; then
 		error "Build failure detected. Reverting flake.lock modifications."
-		git -C "${dotfiles}" restore flake.lock
+		cp "${LOCK_BACKUP}" "${dotfiles}/flake.lock"
 		rm -f "${OUT_LINK}"
 		return 1
 	fi
@@ -340,7 +356,7 @@ main() {
 		fi
 	else
 		subtext "Reverting lockfile modifications..."
-		git -C "${dotfiles}" restore flake.lock
+		cp "${LOCK_BACKUP}" "${dotfiles}/flake.lock"
 		success "Operation aborted. System state and directory remain untouched."
 	fi
 }
