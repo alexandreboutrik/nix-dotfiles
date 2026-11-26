@@ -62,6 +62,21 @@ Options:
 EOF
 }
 
+check_dependencies() {
+	local missing=()
+	local cmd
+	for cmd in nix git jq nvd sudo ssh-add; do
+		if ! command -v "${cmd}" >/dev/null 2>&1; then
+			missing+=("${cmd}")
+		fi
+	done
+
+	if ((${#missing[@]} > 0)); then
+		error "Missing required dependencies: ${missing[*]}"
+		return 1
+	fi
+}
+
 apply_updates() {
 	local dotfiles="$1"
 	local host="$2"
@@ -74,11 +89,21 @@ apply_updates() {
 		return 1
 	fi
 
+	# Ensure we are on 'main' before creating a release commit/tag meant
+	# for origin/main
+	if [[ "${do_push}" == true ]]; then
+		local current_branch
+		current_branch=$(git -C "${dotfiles}" branch --show-current)
+		if [[ "${current_branch}" != "main" ]]; then
+			error "Refusing to tag and push from '${current_branch:-DETACHED HEAD}'. Switch to 'main' first."
+			return 1
+		fi
+	fi
+
 	# Automated Git lockfile commit
 	if [[ "${do_commit}" == true ]]; then
 		subtext "Creating standard lockfile synchronization commit..."
-		git -C "${dotfiles}" add flake.lock
-		git -C "${dotfiles}" commit -m "chore: update flake.lock"
+		git -C "${dotfiles}" commit --only -m "chore: update flake.lock" -- flake.lock
 	fi
 
 	# Automated release tagging and remote push
@@ -91,8 +116,11 @@ apply_updates() {
 			fi
 		fi
 
+		# Read all matching tags into an array to avoid SIGPIPE from head under pipefail
 		local latest_tag new_tag
-		latest_tag=$(git -C "${dotfiles}" tag -l "v*" --sort=-v:refname | head -n 1)
+		local -a tags=()
+		mapfile -t tags < <(git -C "${dotfiles}" tag -l "v*" --sort=-v:refname)
+		latest_tag="${tags[0]:-}"
 		if [[ -z "${latest_tag}" ]]; then
 			latest_tag=$(git -C "${dotfiles}" describe --tags --abbrev=0 2>/dev/null || true)
 		fi
@@ -115,8 +143,8 @@ apply_updates() {
 		subtext "Publishing release tag ${new_tag} (previous: ${latest_tag:-initial})..."
 		git -C "${dotfiles}" tag "${new_tag}"
 
-		subtext "Pushing main branch and tags to upstream remote..."
-		git -C "${dotfiles}" push origin main && git -C "${dotfiles}" push origin main --tags
+		subtext "Pushing main branch and tag ${new_tag} to upstream remote..."
+		git -C "${dotfiles}" push --atomic origin main "refs/tags/${new_tag}"
 	fi
 }
 
@@ -136,6 +164,10 @@ parse_args() {
 		-p | --push)
 			auto_push=true
 			auto_commit=true
+			;;
+		--*)
+			error "Unrecognized option '${arg}'."
+			return 1
 			;;
 		-[a-zA-Z]*)
 			# Parse clustered short options (e.g., -ycp, -yp)
@@ -163,6 +195,9 @@ parse_args() {
 		*)
 			if [[ -z "${host}" ]]; then
 				host="${arg}"
+			else
+				error "Unexpected argument '${arg}'."
+				return 1
 			fi
 			;;
 		esac
@@ -179,6 +214,7 @@ main() {
 	local auto_push=false
 
 	parse_args "$@"
+	check_dependencies
 
 	if [[ ! -d "${dotfiles}" || ! -f "${dotfiles}/flake.lock" ]]; then
 		error "Flake repository root or flake.lock not found at '${dotfiles}'."
@@ -194,6 +230,17 @@ main() {
 			error "Failed to validate sudo authorization."
 			return 1
 		fi
+
+		# Refresh sudo timestamp in the background during long builds
+		(
+			while true; do
+				sleep 60
+				kill -0 "$$" 2>/dev/null || exit
+				sudo -n true 2>/dev/null || exit
+			done
+		) &
+		SUDO_KEEPALIVE_PID=$!
+		trap 'kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true' EXIT
 	fi
 
 	if [[ "${auto_push}" == true ]]; then
@@ -218,7 +265,8 @@ main() {
 	subtext "Updating flake lock inputs (nixpkgs & home-manager)..."
 	local update_err
 	if ! update_err=$(nix flake update --no-warn-dirty --flake "${dotfiles}" 2>&1); then
-		error "Failed to update flake inputs:\n${update_err}"
+		error "Failed to update flake inputs:"
+		printf "%s\n" "${update_err}" >&2
 		return 1
 	fi
 
